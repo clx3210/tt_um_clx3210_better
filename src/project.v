@@ -30,7 +30,7 @@
 
 `default_nettype none
 
-module tt_um_clnxn_pingpong (
+module tt_um_clx3210_better (
   input  wire [7:0] ui_in,    // Dedicated inputs
   output wire [7:0] uo_out,   // Dedicated outputs
   input  wire [7:0] uio_in,   // IOs: Input path
