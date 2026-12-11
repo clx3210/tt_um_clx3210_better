@@ -1,442 +1,291 @@
 /*
- * NES-Class 4-Channel Stereo Chiptune Synthesizer + Standalone UART TX/RX
- * Target: Tiny Tapeout GF180 1x1 tile @ 25 MHz
+ * Covert DSSS + FHSS LoRa Baseband Scrambler, Correlator & SX1262 SPI Hopper
+ * Target: Tiny Tapeout GF180MCU 1x1 tile @ 25 MHz (5V / 3.3V native I/O)
  *
- * Modes (uio_in[0] = UART_MODE):
- *   - UART_MODE = 0 (Chiptune Synth Mode):
- *       4 hardware sound channels (2x Pulse, Triangle Bass, LFSR Noise Drums)
- *       controlled via 2-byte UART RX (ui_in[0]) or built-in 8-step demo (ui_in[2]=1).
- *       True stereo 1-bit Delta-Sigma DACs on uio_out[7] (L/Mono) & uio_out[6] (R).
- *       Live 7-segment VU meter on uo_out[6:0] + activity LED on uo_out[7].
- *   - UART_MODE = 1 (Standalone Bidirectional UART Mode):
- *       8N1 UART RX (ui_in[0]) latches received bytes onto uo_out[7:0] without
- *       modifying synth registers. 8N1 UART TX on uio_out[4] either auto-echoes
- *       RX bytes (ui_in[2]=1) or transmits {3'b010, ui_in[7:3]} on uio_in[1] rising edge.
+ * Architecture (~135 FFs):
+ *   1. 80-bit Grain-inspired Non-Linear Keystream Generator:
+ *      - 40-bit maximal-length LFSR (x^40 + x^21 + x^19 + x^2 + 1)
+ *      - 40-bit non-linear NLFSR with quadratic & cubic feedback + LFSR mixing
+ *      - Non-linear output filter h(x) resistant to Berlekamp-Massey / linear attacks
+ *      - Volatile 80-bit serial ephemeral key loader (KEY_LOAD, KEY_CLK, KEY_DATA)
+ *   2. TX DSSS Scrambler (MODE_RX = 0):
+ *      - XORs slow MCU payload bits (DATA_IN) with high-speed non-linear chips
+ *      - Drives LoRa DIO2 Direct-FSK modulation pin (DIO2_TX)
+ *      - Programmable chip rate (clk/16, /32, /64, /256) & SF (128 or 1024 chips/bit)
+ *   3. RX 1-Bit Sliding Correlator & Auto-Acquisition (MODE_RX = 1):
+ *      - Integrates signed correlation against local NLFSR sequence over SF chips
+ *      - Recovers payload bit (RX_DATA) + lock flag (RX_LOCK) even under heavy noise/jamming
+ *      - Automatic 1-chip phase-slip acquisition when unlocked (AUTO_ACQ = 1)
+ *   4. Autonomous SX1262 SPI Frequency-Hopping Controller (HOP_EN = 1):
+ *      - Issues cycle-accurate 5-byte SX1262 SetRfFrequency (0x86) SPI bursts
+ *      - Hops across 16 non-linear pseudo-random 915 MHz ISM channels (915.00-918.75 MHz)
  */
 
 `default_nettype none
 
 module tt_um_clx3210_better (
   input  wire [7:0] ui_in,    // Dedicated inputs
-  output wire [7:0] uo_out,   // Dedicated outputs (VU meter or UART RX byte)
-  input  wire [7:0] uio_in,   // IOs: Input path (UART_MODE, TX_SEND)
-  output wire [7:0] uio_out,  // IOs: Output path (Audio L/R, UART_ACT, UART_TX)
+  output wire [7:0] uo_out,   // Dedicated outputs
+  input  wire [7:0] uio_in,   // IOs: Input path
+  output wire [7:0] uio_out,  // IOs: Output path
   output wire [7:0] uio_oe,   // IOs: Enable path (active high: 0=input, 1=output)
   input  wire       ena,      // always 1 when powered
   input  wire       clk,      // 25 MHz system clock
-  input  wire       rst_n     // active-low reset
+  input  wire       rst_n     // active-low global reset
 );
 
   // -------------------------------------------------------------------------
   // Control Inputs
   // -------------------------------------------------------------------------
-  wire uart_mode   = uio_in[0]; // 0: Chiptune Synth Mode, 1: Standalone UART TX/RX Mode
-  wire tx_send_pin = uio_in[1]; // Rising edge triggers manual UART TX in Standalone mode
+  wire       data_in    = ui_in[0];   // TX payload bit or RX demodulated DIO2
+  wire       mode_rx    = ui_in[1];   // 0 = TX DSSS, 1 = RX Correlator
+  wire       hop_en     = ui_in[2];   // 1 = Autonomous SX1262 SPI freq hopping
+  wire [1:0] rate_sel   = ui_in[4:3]; // Chip divider: 00=/16, 01=/32, 10=/64, 11=/256
+  wire       sf_sel     = ui_in[5];   // Spreading factor: 0=128, 1=1024 chips/bit
+  wire       auto_acq   = ui_in[6];   // 1 = Auto 1-chip phase slip when RX unlocked
+  wire       run_en     = ui_in[7];   // 1 = Run, 0 = Hold/pause
 
-  wire uart_rx_pin = ui_in[0];
-  wire baud_sel    = ui_in[1]; // 0: 115,200 baud (217 clks), 1: 31,250 baud (800 clks)
-  wire demo_en     = !uart_mode && ui_in[2]; // Synth mode: built-in 8-step demo loop
-  wire tx_echo_en  =  uart_mode && ui_in[2]; // UART mode: auto-echo RX bytes out TX
-  wire mute_ch0    = ui_in[3];
-  wire mute_ch1    = ui_in[4];
-  wire mute_ch2    = ui_in[5];
-  wire mute_ch3    = ui_in[6];
-  wire stereo_en   = ui_in[7]; // 1: stereo panning, 0: mono on both L & R
-
-  // -------------------------------------------------------------------------
-  // Timing Dividers (25 MHz -> 24.414 kHz sample tick -> envelope & demo ticks)
-  // -------------------------------------------------------------------------
-  reg [9:0]  sample_cnt;
-  wire       sample_tick = (sample_cnt == 10'd1023);
-
-  reg [9:0]  env_cnt;
-  reg [1:0]  decay_speed; // 0 = fastest (~190 Hz), 3 = slowest (~24 Hz)
-  wire       env_base_tick = sample_tick && (env_cnt[6:0] == 7'h7F); // ~190.7 Hz
-
-  wire env_tick = (decay_speed == 2'd0) ? env_base_tick :
-                  (decay_speed == 2'd1) ? (env_base_tick && env_cnt[7]) :
-                  (decay_speed == 2'd2) ? (env_base_tick && (env_cnt[8:7] == 2'b11)) :
-                                          (env_base_tick && (env_cnt[9:7] == 3'b111));
-
-  // Demo sequencer step (~8 steps/sec)
-  reg        demo_en_prev;
-  reg [1:0]  demo_div;
-  reg [2:0]  demo_step;
-  wire       demo_step_tick = env_base_tick && (env_cnt[9:7] == 3'b111) && (demo_div == 2'd2);
-  wire       demo_trigger   = demo_en && (demo_step_tick || !demo_en_prev);
+  wire       key_load   = uio_in[0];  // 1 = Shift 80-bit ephemeral key into NLFSR/LFSR
+  wire       key_clk    = uio_in[1];  // Serial key clock (sync edge-detected)
+  wire       key_data   = uio_in[2];  // Serial key data in
+  wire       phase_slip = uio_in[3];  // Rising edge: manual phase slip (RX) / hop (TX)
 
   // -------------------------------------------------------------------------
-  // Half-Duplex UART RX + TX (8N1, 25 MHz clock, shared 10-bit baud counter)
+  // Synchronous Edge Detectors (Single Clock Domain)
   // -------------------------------------------------------------------------
-  wire [9:0] baud_clks      = baud_sel ? 10'd799 : 10'd216;
-  wire [9:0] baud_half_clks = baud_sel ? 10'd399 : 10'd108;
+  reg  key_clk_d1, key_clk_d2;
+  wire key_clk_rise = key_clk_d1 && !key_clk_d2;
 
-  reg        rx_d1, rx_d2;
-  reg        uart_busy;
-  reg [9:0]  uart_cnt;
-  reg [3:0]  uart_bit;
-  reg [7:0]  uart_shreg;
+  reg  slip_d1, slip_d2;
+  wire slip_rise = slip_d1 && !slip_d2;
 
-  reg [3:0]  cmd_addr;
-  reg        cmd_armed;
-  reg [1:0]  uart_act_cnt;
-
-  wire       uart_byte_done = uart_busy && (uart_cnt == 10'd0) && (uart_bit == 4'd9);
-  wire       uart_rx_valid  = uart_byte_done && (rx_d2 == 1'b1);
-
-  reg        tx_send_d1;
-  wire       tx_send_rise = tx_send_pin && !tx_send_d1;
-  reg        tx_busy;
-  reg [3:0]  tx_bit;
-  reg [7:0]  tx_shreg;
-  reg        tx_out;
+  reg  rx_d1, rx_d2;
 
   // -------------------------------------------------------------------------
-  // 4-Channel Synth State Registers (13-bit phase @ 24.414 kHz, 3-bit vol)
+  // 80-Bit Grain-Style NLFSR + LFSR Keystream Generator
   // -------------------------------------------------------------------------
-  // Ch0: Pulse 1
-  reg [12:0] ch0_phase;
-  reg [6:0]  ch0_note;
-  reg        ch0_duty; // 0: 25%, 1: 50%
-  reg        ch0_decay;
-  reg [2:0]  ch0_vol;
+  reg [39:0] lfsr;
+  reg [39:0] nlfsr;
 
-  // Ch1: Pulse 2
-  reg [12:0] ch1_phase;
-  reg [6:0]  ch1_note;
-  reg        ch1_duty;
-  reg        ch1_decay;
-  reg [2:0]  ch1_vol;
+  // Primitive 40-bit LFSR feedback (with all-zero lockup guard)
+  wire lfsr_zero = (lfsr == 40'd0);
+  wire lfsr_fb   = lfsr[0] ^ lfsr[2] ^ lfsr[19] ^ lfsr[21] ^ lfsr_zero;
 
-  // Ch2: Triangle Bass
-  reg [12:0] ch2_phase;
-  reg [6:0]  ch2_note;
-  reg        ch2_decay;
-  reg [2:0]  ch2_vol;
+  // Non-linear 40-bit NLFSR feedback (linear + quadratic + cubic + LFSR injection)
+  wire nlfsr_fb  = lfsr[0] ^
+                   nlfsr[0] ^ nlfsr[7] ^ nlfsr[15] ^ nlfsr[24] ^ nlfsr[31] ^
+                   (nlfsr[35] & nlfsr[27]) ^
+                   (nlfsr[19] & nlfsr[11]) ^
+                   (nlfsr[29] & nlfsr[13] & nlfsr[5]);
 
-  // Ch3: 9-bit LFSR Noise Drums
-  reg [8:0]  lfsr;
-  reg [4:0]  noise_cnt;
-  reg [3:0]  ch3_rate;
-  reg        ch3_short;
-  reg        ch3_decay;
-  reg [2:0]  ch3_vol;
+  // Non-linear output filter h(x)
+  wire chip_bit  = nlfsr[0] ^ lfsr[12] ^
+                   (nlfsr[9]  & lfsr[25]) ^
+                   (nlfsr[22] & lfsr[37]) ^
+                   (lfsr[5]   & lfsr[31] & nlfsr[33]);
+
+  // 4-bit non-linear hop channel derived from state
+  wire [3:0] next_hop_ch = {nlfsr[38] ^ lfsr[17],
+                            lfsr[27]  ^ nlfsr[18],
+                            nlfsr[14] ^ lfsr[3],
+                            lfsr[6]   ^ nlfsr[30]};
 
   // -------------------------------------------------------------------------
-  // Built-in 8-Step Demo Song ROM (C-major / A-minor upbeat chiptune loop)
+  // Chip Rate Divider & Symbol Window Counter
   // -------------------------------------------------------------------------
-  reg [6:0] demo_n0, demo_n1, demo_n2;
+  reg [7:0] chip_div;
+  reg [9:0] sym_cnt;
+
+  wire [7:0] div_limit = (rate_sel == 2'd0) ? 8'd15  :
+                         (rate_sel == 2'd1) ? 8'd31  :
+                         (rate_sel == 2'd2) ? 8'd63  : 8'd255;
+
+  wire [9:0] sf_limit  = sf_sel ? 10'd1023 : 10'd127;
+  wire       chip_tick = run_en && !key_load && (chip_div == div_limit);
+  wire       sym_end   = chip_tick && (sym_cnt == sf_limit);
+
+  // -------------------------------------------------------------------------
+  // TX Scrambler & RX 1-Bit Sliding Correlator
+  // -------------------------------------------------------------------------
+  reg        dio2_tx;
+  reg        sym_strobe;
+  reg        chip_clk_out;
+
+  reg [10:0] corr_acc;     // Signed accumulator (-1024 .. +1023)
+  reg        rx_data_out;
+  reg        rx_lock;
+  reg        slip_pending; // Hold NLFSR for 1 chip on next tick to slip phase
+
+  wire       rx_match    = ~(rx_d2 ^ chip_bit);
+  wire [10:0] corr_step  = rx_match ? (corr_acc + 11'd1) : (corr_acc - 11'd1);
+  wire [10:0] corr_abs   = corr_step[10] ? (~corr_step + 11'd1) : corr_step;
+  // Lock threshold: >= 50% correlation (64 for SF=128, 512 for SF=1024)
+  wire       corr_locked = sf_sel ? (corr_abs >= 11'd512) : (corr_abs >= 11'd64);
+
+  // -------------------------------------------------------------------------
+  // Autonomous SX1262 SPI Frequency-Hopping Master (Mode 0, clk/4 = 6.25 MHz)
+  // Sends 5-byte SetRfFrequency: [0x86, 0x39, 0x30 + 4*hop_ch, 0x00, 0x00]
+  // Channels: 915.00 MHz .. 918.75 MHz in exact 250 kHz steps (US ISM band)
+  // -------------------------------------------------------------------------
+  reg        spi_busy;
+  reg [1:0]  spi_div;
+  reg [5:0]  spi_bit;      // 0..39 (40 bits MSB-first)
+  reg [3:0]  hop_ch;
+  reg        spi_nss;
+  reg        spi_sck;
+  reg        spi_mosi;
+
+  wire [5:0] freq_b2_hi = 6'h0C + {2'b00, hop_ch}; // 0x0C..0x1B -> <<2 = 0x30..0x6C
+  wire [7:0] freq_byte2 = {freq_b2_hi, 2'b00};
+
+  // Combinational mux for current SPI byte & bit (zero 40-bit shift register!)
+  reg  [7:0] spi_cur_byte;
   always @(*) begin
-    case (demo_step)
-      3'd0: begin demo_n0 = 7'h50; demo_n1 = 7'h44; demo_n2 = 7'h30; end // C5, E4, C3
-      3'd1: begin demo_n0 = 7'h54; demo_n1 = 7'h44; demo_n2 = 7'h30; end // E5
-      3'd2: begin demo_n0 = 7'h57; demo_n1 = 7'h47; demo_n2 = 7'h37; end // G5, G4, G3
-      3'd3: begin demo_n0 = 7'h60; demo_n1 = 7'h47; demo_n2 = 7'h37; end // C6
-      3'd4: begin demo_n0 = 7'h59; demo_n1 = 7'h45; demo_n2 = 7'h35; end // A5, F4, F3
-      3'd5: begin demo_n0 = 7'h57; demo_n1 = 7'h45; demo_n2 = 7'h35; end // G5
-      3'd6: begin demo_n0 = 7'h55; demo_n1 = 7'h49; demo_n2 = 7'h39; end // F5, A4, A3
-      3'd7: begin demo_n0 = 7'h54; demo_n1 = 7'h4B; demo_n2 = 7'h37; end // E5, B4, G3
+    case (spi_bit[5:3])
+      3'd0:    spi_cur_byte = 8'h86;      // SX1262 SetRfFrequency opcode
+      3'd1:    spi_cur_byte = 8'h39;      // 915 MHz MSB
+      3'd2:    spi_cur_byte = freq_byte2; // 915.00 + hop_ch * 0.25 MHz
+      default: spi_cur_byte = 8'h00;      // Lower 16 bits = 0x0000
     endcase
   end
+  wire spi_next_bit = spi_cur_byte[3'd7 - spi_bit[2:0]];
+
+  wire hop_trigger = !key_load && !spi_busy &&
+                     ((hop_en && sym_end) || (!mode_rx && slip_rise));
 
   // -------------------------------------------------------------------------
-  // Shared 12-TET Note-to-Phase-Increment Lookup + Shared 13-bit Phase Adder
-  // fs = 24,414.06 Hz, 13-bit phase -> f = inc * 2.98023 Hz
-  // -------------------------------------------------------------------------
-  function [10:0] note_to_inc(input [6:0] note);
-    reg [10:0] base_inc;
-    begin
-      case (note[3:0])
-        4'd0:  base_inc = 11'd702;  // C7  2093.0 Hz
-        4'd1:  base_inc = 11'd744;  // C#7 2217.5 Hz
-        4'd2:  base_inc = 11'd788;  // D7  2349.3 Hz
-        4'd3:  base_inc = 11'd835;  // D#7 2489.0 Hz
-        4'd4:  base_inc = 11'd885;  // E7  2637.0 Hz
-        4'd5:  base_inc = 11'd937;  // F7  2793.8 Hz
-        4'd6:  base_inc = 11'd993;  // F#7 2960.0 Hz
-        4'd7:  base_inc = 11'd1052; // G7  3136.0 Hz
-        4'd8:  base_inc = 11'd1115; // G#7 3322.4 Hz
-        4'd9:  base_inc = 11'd1181; // A7  3520.0 Hz
-        4'd10: base_inc = 11'd1251; // A#7 3729.3 Hz
-        4'd11: base_inc = 11'd1326; // B7  3951.1 Hz
-        default: base_inc = 11'd0;
-      endcase
-      note_to_inc = (note == 7'd0) ? 11'd0 : (base_inc >> (3'd7 - note[6:4]));
-    end
-  endfunction
-
-  wire [6:0]  active_note  = (sample_cnt[1:0] == 2'd0) ? ch0_note :
-                             (sample_cnt[1:0] == 2'd1) ? ch1_note : ch2_note;
-  wire [12:0] active_phase = (sample_cnt[1:0] == 2'd0) ? ch0_phase :
-                             (sample_cnt[1:0] == 2'd1) ? ch1_phase : ch2_phase;
-  wire [12:0] next_phase   = active_phase + {2'b00, note_to_inc(active_note)};
-
-  // -------------------------------------------------------------------------
-  // Waveform Synthesis & Compact 6-bit Stereo Mixer (Zero Multipliers!)
-  // -------------------------------------------------------------------------
-  wire p0_hi = ch0_duty ? !ch0_phase[12] : (ch0_phase[12:11] == 2'b00);
-  wire p1_hi = ch1_duty ? !ch1_phase[12] : (ch1_phase[12:11] == 2'b00);
-
-  wire [2:0] s0 = (mute_ch0 || ch0_note == 7'd0 || !p0_hi) ? 3'd0 : ch0_vol;
-  wire [2:0] s1 = (mute_ch1 || ch1_note == 7'd0 || !p1_hi) ? 3'd0 : ch1_vol;
-
-  wire [2:0] tri_raw = ch2_phase[12] ? ~ch2_phase[11:9] : ch2_phase[11:9];
-  wire [2:0] s2 = (mute_ch2 || ch2_note == 7'd0 || ch2_vol == 3'd0) ? 3'd0 :
-                  ch2_vol[2] ? tri_raw : {1'b0, tri_raw[2:1]};
-
-  wire [2:0] s3 = (mute_ch3 || !lfsr[0]) ? 3'd0 : ch3_vol;
-
-  // Compact mixer (max = 7 * 8 = 56, fits in 6 bits -> 7-bit Delta-Sigma DAC!)
-  // Mono:   L = R = 2*s0 + 2*s1 + 2*s2 + 2*s3
-  // Stereo: L     = 3*s0 + 1*s1 + 2*s2 + 2*s3 (Ch0 3:1 Left, Ch1 1:3 Right)
-  //         R     = 1*s0 + 3*s1 + 2*s2 + 2*s3
-  wire [4:0] center = {1'b0, s2, 1'b0} + {1'b0, s3, 1'b0}; // 2*(s2+s3), max 28
-  wire [4:0] l_pan  = stereo_en ? ({1'b0, s0, 1'b0} + {2'b00, s0} + {2'b00, s1})
-                                : ({1'b0, s0, 1'b0} + {1'b0, s1, 1'b0});
-  wire [4:0] r_pan  = stereo_en ? ({1'b0, s1, 1'b0} + {2'b00, s1} + {2'b00, s0})
-                                : ({1'b0, s0, 1'b0} + {1'b0, s1, 1'b0});
-
-  wire [5:0] mix_l  = {1'b0, center} + {1'b0, l_pan}; // 0..56 (out of 64)
-  wire [5:0] mix_r  = {1'b0, center} + {1'b0, r_pan}; // 0..56 (out of 64)
-
-  // -------------------------------------------------------------------------
-  // Stereo 1-Bit Delta-Sigma DACs (6-bit input, 25 MHz oversampling)
-  // -------------------------------------------------------------------------
-  reg  [5:0] dac_acc_l, dac_acc_r;
-  reg        dac_out_l, dac_out_r;
-  wire [6:0] dac_sum_l = {1'b0, dac_acc_l} + {1'b0, mix_l};
-  wire [6:0] dac_sum_r = {1'b0, dac_acc_r} + {1'b0, mix_r};
-
-  // -------------------------------------------------------------------------
-  // Sequential Logic (Single 25 MHz Clock Domain, Native GF180 Async Reset)
+  // Sequential Logic (Single 25 MHz Clock Domain, Async Active-Low Reset)
   // -------------------------------------------------------------------------
   always @(posedge clk or negedge rst_n) begin
     if (!rst_n) begin
-      sample_cnt   <= 10'd0;
-      env_cnt      <= 10'd0;
-      decay_speed  <= 2'd1;
-      demo_en_prev <= 1'b0;
-      demo_div     <= 2'd0;
-      demo_step    <= 3'd0;
+      key_clk_d1   <= 1'b0;
+      key_clk_d2   <= 1'b0;
+      slip_d1      <= 1'b0;
+      slip_d2      <= 1'b0;
+      rx_d1        <= 1'b0;
+      rx_d2        <= 1'b0;
 
-      rx_d1        <= 1'b1;
-      rx_d2        <= 1'b1;
-      uart_busy    <= 1'b0;
-      uart_cnt     <= 10'd0;
-      uart_bit     <= 4'd0;
-      uart_shreg   <= 8'd0;
-      cmd_addr     <= 4'd0;
-      cmd_armed    <= 1'b0;
-      uart_act_cnt <= 2'd0;
+      // Non-zero default seed (overwritten at boot via KEY_LOAD/KEY_CLK/KEY_DATA)
+      lfsr         <= 40'hA5_3C9E_71D5;
+      nlfsr        <= 40'h5A_C361_8E2B;
 
-      tx_send_d1   <= 1'b0;
-      tx_busy      <= 1'b0;
-      tx_bit       <= 4'd0;
-      tx_shreg     <= 8'd0;
-      tx_out       <= 1'b1;
+      chip_div     <= 8'd0;
+      sym_cnt      <= 10'd0;
+      dio2_tx      <= 1'b0;
+      sym_strobe   <= 1'b0;
+      chip_clk_out <= 1'b0;
 
-      ch0_phase    <= 13'd0;
-      ch0_note     <= 7'd0;
-      ch0_duty     <= 1'b0;
-      ch0_decay    <= 1'b0;
-      ch0_vol      <= 3'd0;
+      corr_acc     <= 11'd0;
+      rx_data_out  <= 1'b0;
+      rx_lock      <= 1'b0;
+      slip_pending <= 1'b0;
 
-      ch1_phase    <= 13'd0;
-      ch1_note     <= 7'd0;
-      ch1_duty     <= 1'b1;
-      ch1_decay    <= 1'b0;
-      ch1_vol      <= 3'd0;
-
-      ch2_phase    <= 13'd0;
-      ch2_note     <= 7'd0;
-      ch2_decay    <= 1'b0;
-      ch2_vol      <= 3'd0;
-
-      lfsr         <= 9'h1FF;
-      noise_cnt    <= 5'd0;
-      ch3_rate     <= 4'd2;
-      ch3_short    <= 1'b0;
-      ch3_decay    <= 1'b0;
-      ch3_vol      <= 3'd0;
-
-      dac_acc_l    <= 6'd0;
-      dac_acc_r    <= 6'd0;
-      dac_out_l    <= 1'b0;
-      dac_out_r    <= 1'b0;
+      spi_busy     <= 1'b0;
+      spi_div      <= 2'd0;
+      spi_bit      <= 6'd0;
+      hop_ch       <= 4'd0;
+      spi_nss      <= 1'b1;
+      spi_sck      <= 1'b0;
+      spi_mosi     <= 1'b0;
     end else begin
-      // 1. Delta-Sigma DACs update every 25 MHz clock
-      dac_acc_l <= dac_sum_l[5:0];
-      dac_out_l <= dac_sum_l[6];
-      dac_acc_r <= dac_sum_r[5:0];
-      dac_out_r <= dac_sum_r[6];
-
-      // 2. Sample, Envelope, and Demo timing counters
-      sample_cnt <= sample_cnt + 10'd1;
-
-      // Time-multiplexed phase updates using ONE shared 13-bit adder + pitch ROM
-      if (sample_cnt == 10'd0)
-        ch0_phase <= next_phase;
-      else if (sample_cnt == 10'd1)
-        ch1_phase <= next_phase;
-      else if (sample_cnt == 10'd2)
-        ch2_phase <= next_phase;
-
-      if (sample_tick) begin
-        env_cnt <= env_cnt + 10'd1;
-        if (noise_cnt == 5'd0) begin
-          noise_cnt <= {ch3_rate, 1'b0};
-          lfsr <= {ch3_short ? (lfsr[0] ^ lfsr[3]) : (lfsr[0] ^ lfsr[4]), lfsr[8:1]};
-        end else begin
-          noise_cnt <= noise_cnt - 5'd1;
-        end
-      end
-
-      if (env_base_tick) begin
-        if (uart_act_cnt != 2'd0)
-          uart_act_cnt <= uart_act_cnt - 2'd1;
-        if (env_cnt[9:7] == 3'b111) begin
-          if (demo_div == 2'd2) begin
-            demo_div <= 2'd0;
-            if (demo_en)
-              demo_step <= demo_step + 3'd1;
-          end else begin
-            demo_div <= demo_div + 2'd1;
-          end
-        end
-      end
-
-      // 3. Hardware Auto-Decay Envelopes
-      if (env_tick) begin
-        if (ch0_decay && ch0_vol != 3'd0) ch0_vol <= ch0_vol - 3'd1;
-        if (ch1_decay && ch1_vol != 3'd0) ch1_vol <= ch1_vol - 3'd1;
-        if (ch2_decay && ch2_vol != 3'd0) ch2_vol <= ch2_vol - 3'd1;
-        if (ch3_decay && ch3_vol != 3'd0) ch3_vol <= ch3_vol - 3'd1;
-      end
-
-      // 4. Built-in Demo Sequencer
-      demo_en_prev <= demo_en;
-      if (demo_trigger) begin
-        ch0_note  <= demo_n0;
-        ch0_duty  <= 1'b0;
-        ch0_decay <= 1'b1;
-        ch0_vol   <= 3'd6;
-
-        ch1_note  <= demo_n1;
-        ch1_duty  <= 1'b1;
-        ch1_decay <= 1'b1;
-        ch1_vol   <= 3'd5;
-
-        ch2_note  <= demo_n2;
-        ch2_decay <= 1'b0;
-        ch2_vol   <= 3'd6;
-
-        ch3_rate  <= demo_step[0] ? 4'd1 : 4'd5;
-        ch3_short <= (demo_step == 3'd6);
-        ch3_decay <= 1'b1;
-        ch3_vol   <= demo_step[0] ? 3'd3 : 3'd6;
-      end
-
-      // 5. Half-Duplex UART RX & TX (shares single 10-bit baud counter uart_cnt)
-      rx_d1      <= uart_rx_pin;
+      // Synchronizers
+      key_clk_d1 <= key_clk;
+      key_clk_d2 <= key_clk_d1;
+      slip_d1    <= phase_slip;
+      slip_d2    <= slip_d1;
+      rx_d1      <= data_in;
       rx_d2      <= rx_d1;
-      tx_send_d1 <= tx_send_pin;
 
-      if (uart_busy) begin
-        if (uart_cnt == 10'd0) begin
-          if (uart_bit == 4'd0) begin
-            if (rx_d2 == 1'b0) begin
-              uart_bit <= 4'd1;
-              uart_cnt <= baud_clks;
-            end else begin
-              uart_busy <= 1'b0;
-            end
-          end else if (uart_bit <= 4'd8) begin
-            uart_shreg <= {rx_d2, uart_shreg[7:1]};
-            uart_bit   <= uart_bit + 4'd1;
-            uart_cnt   <= baud_clks;
-          end else begin
-            uart_busy <= 1'b0;
-            if (uart_mode && tx_echo_en && (rx_d2 == 1'b1)) begin
-              tx_busy  <= 1'b1;
-              tx_shreg <= uart_shreg;
-              tx_bit   <= 4'd0;
-              uart_cnt <= baud_clks;
-              tx_out   <= 1'b0; // Start bit
-            end
-          end
-        end else begin
-          uart_cnt <= uart_cnt - 10'd1;
+      // 1. Ephemeral 80-bit Key Shift-In Mode
+      if (key_load) begin
+        chip_div     <= 8'd0;
+        sym_cnt      <= 10'd0;
+        corr_acc     <= 11'd0;
+        rx_lock      <= 1'b0;
+        slip_pending <= 1'b0;
+        sym_strobe   <= 1'b0;
+        chip_clk_out <= 1'b0;
+
+        if (key_clk_rise) begin
+          nlfsr <= {nlfsr[38:0], lfsr[39]};
+          lfsr  <= {lfsr[38:0],  key_data};
         end
-      end else if (tx_busy) begin
-        if (uart_cnt == 10'd0) begin
-          uart_cnt <= baud_clks;
-          if (tx_bit < 4'd8) begin
-            tx_out   <= tx_shreg[0];
-            tx_shreg <= {1'b1, tx_shreg[7:1]};
-            tx_bit   <= tx_bit + 4'd1;
-          end else if (tx_bit == 4'd8) begin
-            tx_out <= 1'b1; // Stop bit
-            tx_bit <= 4'd9;
-          end else begin
-            tx_busy <= 1'b0;
-            tx_out  <= 1'b1;
-          end
+      end else if (run_en) begin
+        // Manual phase slip request in RX mode
+        if (mode_rx && slip_rise)
+          slip_pending <= 1'b1;
+
+        // Chip rate divider
+        if (chip_div == div_limit) begin
+          chip_div     <= 8'd0;
+          chip_clk_out <= 1'b1;
         end else begin
-          uart_cnt <= uart_cnt - 10'd1;
+          chip_div     <= chip_div + 8'd1;
+          if (chip_div == {1'b0, div_limit[7:1]})
+            chip_clk_out <= 1'b0;
+        end
+
+        // Chip-rate datapath (TX scrambler + RX correlator + NLFSR step)
+        if (chip_tick) begin
+          // TX output: payload XOR non-linear chip
+          dio2_tx    <= data_in ^ chip_bit;
+          sym_strobe <= (sym_cnt == sf_limit);
+
+          // Advance NLFSR/LFSR unless holding 1 chip for RX phase slip
+          if (slip_pending) begin
+            slip_pending <= 1'b0;
+          end else begin
+            lfsr  <= {lfsr_fb,  lfsr[39:1]};
+            nlfsr <= {nlfsr_fb, nlfsr[39:1]};
+          end
+
+          // Symbol window & RX sliding correlator
+          if (sym_cnt == sf_limit) begin
+            sym_cnt <= 10'd0;
+            if (mode_rx) begin
+              rx_data_out <= corr_step[10]; // Sign bit: +corr -> 0, -corr -> 1
+              rx_lock     <= corr_locked;
+              corr_acc    <= 11'd0;
+              if (auto_acq && !corr_locked)
+                slip_pending <= 1'b1;
+            end else begin
+              corr_acc <= 11'd0;
+            end
+          end else begin
+            sym_cnt <= sym_cnt + 10'd1;
+            if (mode_rx)
+              corr_acc <= corr_step;
+          end
         end
       end else begin
-        tx_out <= 1'b1;
-        if (rx_d2 == 1'b0) begin
-          uart_busy <= 1'b1;
-          uart_cnt  <= baud_half_clks;
-          uart_bit  <= 4'd0;
-        end else if (uart_mode && !tx_echo_en && tx_send_rise) begin
-          tx_busy  <= 1'b1;
-          tx_shreg <= {3'b010, ui_in[7:3]};
-          tx_bit   <= 4'd0;
-          uart_cnt <= baud_clks;
-          tx_out   <= 1'b0; // Start bit
-        end
+        sym_strobe   <= 1'b0;
+        chip_clk_out <= 1'b0;
       end
 
-      // 6. 2-Byte Synth Register Parser (Synth Mode only)
-      if (uart_rx_valid) begin
-        uart_act_cnt <= 2'd3;
-        if (!uart_mode) begin
-          if (uart_shreg[7]) begin
-            cmd_addr  <= uart_shreg[3:0];
-            cmd_armed <= 1'b1;
-          end else if (cmd_armed) begin
-            cmd_armed <= 1'b0;
-            case (cmd_addr)
-              4'd0: ch0_note <= uart_shreg[6:0];
-              4'd1: begin
-                ch0_duty  <= uart_shreg[6];
-                ch0_decay <= uart_shreg[4];
-                ch0_vol   <= uart_shreg[3:1];
-              end
-              4'd2: ch1_note <= uart_shreg[6:0];
-              4'd3: begin
-                ch1_duty  <= uart_shreg[6];
-                ch1_decay <= uart_shreg[4];
-                ch1_vol   <= uart_shreg[3:1];
-              end
-              4'd4: ch2_note <= uart_shreg[6:0];
-              4'd5: begin
-                ch2_decay <= uart_shreg[4];
-                ch2_vol   <= uart_shreg[3:1];
-              end
-              4'd6: begin
-                ch3_short <= uart_shreg[4];
-                ch3_rate  <= uart_shreg[3:0];
-              end
-              4'd7: begin
-                ch3_decay <= uart_shreg[4];
-                ch3_vol   <= uart_shreg[3:1];
-              end
-              4'd8: decay_speed <= uart_shreg[1:0];
-              default: ;
-            endcase
+      // 2. Autonomous SX1262 SPI Frequency-Hopping Master
+      if (hop_trigger) begin
+        hop_ch   <= next_hop_ch;
+        spi_busy <= 1'b1;
+        spi_nss  <= 1'b0;
+        spi_sck  <= 1'b0;
+        spi_div  <= 2'd0;
+        spi_bit  <= 6'd0;
+        spi_mosi <= 1'b1; // MSB of 0x86 is 1
+      end else if (spi_busy) begin
+        spi_div <= spi_div + 2'd1;
+        if (spi_div == 2'd0) begin
+          spi_mosi <= spi_next_bit;
+          spi_sck  <= 1'b0;
+        end else if (spi_div == 2'd2) begin
+          spi_sck  <= 1'b1; // Rising edge: SX1262 samples MOSI
+        end else if (spi_div == 2'd3) begin
+          spi_sck  <= 1'b0;
+          if (spi_bit == 6'd39) begin
+            spi_busy <= 1'b0;
+            spi_nss  <= 1'b1;
+            spi_mosi <= 1'b0;
+          end else begin
+            spi_bit <= spi_bit + 6'd1;
           end
         end
       end
@@ -444,30 +293,13 @@ module tt_um_clx3210_better (
   end
 
   // -------------------------------------------------------------------------
-  // Live 7-Segment / Bargraph VU Meter on uo_out[7:0]
+  // Pin Assignments
   // -------------------------------------------------------------------------
-  wire [2:0] vu_lvl = mix_l[5:3];
-  reg  [6:0] vu_bar;
-  always @(*) begin
-    case (vu_lvl)
-      3'd0: vu_bar = 7'b0000000;
-      3'd1: vu_bar = 7'b0000001;
-      3'd2: vu_bar = 7'b0000011;
-      3'd3: vu_bar = 7'b0000111;
-      3'd4: vu_bar = 7'b0001111;
-      3'd5: vu_bar = 7'b0011111;
-      3'd6: vu_bar = 7'b0111111;
-      3'd7: vu_bar = 7'b1111111;
-    endcase
-  end
-
-  wire uart_act = (uart_act_cnt != 2'd0);
-
-  assign uo_out  = uart_mode ? uart_shreg : {uart_act | (demo_en & demo_step[0]), vu_bar};
-  assign uio_out = {dac_out_l, dac_out_r, uart_act, tx_out, 4'b0000};
+  assign uo_out  = {hop_ch, sym_strobe, rx_lock, rx_data_out, dio2_tx};
+  assign uio_out = {chip_clk_out, spi_mosi, spi_sck, spi_nss, 4'b0000};
   assign uio_oe  = 8'b1111_0000;
 
   // Suppress unused input warnings
-  wire _unused_ok = &{ena, uio_in[7:2]};
+  wire _unused_ok = &{ena, uio_in[7:4]};
 
 endmodule

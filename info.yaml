@@ -1,9 +1,9 @@
 # Tiny Tapeout project information
 project:
-  title:        "UART 4-Ch Stereo Chiptune Synth" # Project title
+  title:        "Covert DSSS/FHSS LoRa Scrambler" # Project title
   author:       "clx3210" # Your name
   discord:      ""      # Your discord username, for communication and automatically assigning you a Tapeout role (optional)
-  description:  "NES-class 4-channel stereo chiptune sound chip (2x pulse, triangle, LFSR noise) with UART control, auto-decay envelopes, demo song, and 7-seg VU meter" # One line description of what your project does
+  description:  "80-bit Grain-style NLFSR DSSS scrambler, 1-bit sliding correlator, and autonomous SX1262 SPI frequency-hopping controller for covert LoRa" # One line description of what your project does
   language:     "Verilog" # other examples include SystemVerilog, Amaranth, VHDL, etc
   clock_hz:     25000000 # Clock frequency in Hz (or 0 if not applicable)
 
@@ -23,34 +23,34 @@ project:
 # This section is for the datasheet/website. Use descriptive names (e.g., RX, TX, MOSI, SCL, SEG_A, etc.).
 pinout:
   # Inputs
-  ui[0]: "UART_RX"
-  ui[1]: "BAUD_SEL"
-  ui[2]: "DEMO_EN"
-  ui[3]: "MUTE_CH0"
-  ui[4]: "MUTE_CH1"
-  ui[5]: "MUTE_CH2"
-  ui[6]: "MUTE_CH3"
-  ui[7]: "STEREO_EN"
+  ui[0]: "DATA_IN"
+  ui[1]: "MODE_RX"
+  ui[2]: "HOP_EN"
+  ui[3]: "RATE_0"
+  ui[4]: "RATE_1"
+  ui[5]: "SF_SEL"
+  ui[6]: "AUTO_ACQ"
+  ui[7]: "RUN_EN"
 
   # Outputs
-  uo[0]: "VU_0"
-  uo[1]: "VU_1"
-  uo[2]: "VU_2"
-  uo[3]: "VU_3"
-  uo[4]: "VU_4"
-  uo[5]: "VU_5"
-  uo[6]: "VU_6"
-  uo[7]: "ACT_LED"
+  uo[0]: "DIO2_TX"
+  uo[1]: "RX_DATA"
+  uo[2]: "RX_LOCK"
+  uo[3]: "SYM_CLK"
+  uo[4]: "HOP_CH0"
+  uo[5]: "HOP_CH1"
+  uo[6]: "HOP_CH2"
+  uo[7]: "HOP_CH3"
 
   # Bidirectional pins
-  uio[0]: "UART_MODE"
-  uio[1]: "TX_SEND"
-  uio[2]: ""
-  uio[3]: ""
-  uio[4]: "UART_TX"
-  uio[5]: "UART_ACT"
-  uio[6]: "AUDIO_R"
-  uio[7]: "AUDIO_L"
+  uio[0]: "KEY_LOAD"
+  uio[1]: "KEY_CLK"
+  uio[2]: "KEY_DATA"
+  uio[3]: "PHASE_SLIP"
+  uio[4]: "SPI_NSS"
+  uio[5]: "SPI_SCK"
+  uio[6]: "SPI_MOSI"
+  uio[7]: "CHIP_CLK"
 
 # Do not change!
 yaml_version: 6
