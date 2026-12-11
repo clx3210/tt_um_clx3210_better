@@ -1,9 +1,9 @@
 # Tiny Tapeout project information
 project:
-  title:        "Mini-FPGA (12-CLB)" # Project title
+  title:        "UART 4-Ch Stereo Chiptune Synth" # Project title
   author:       "clx3210" # Your name
   discord:      ""      # Your discord username, for communication and automatically assigning you a Tapeout role (optional)
-  description:  "12-CLB 3-stage loop-free reconfigurable Mini-FPGA with LUT3+DFF cells and serial bitstream loader" # One line description of what your project does
+  description:  "NES-class 4-channel stereo chiptune sound chip (2x pulse, triangle, LFSR noise) with UART control, auto-decay envelopes, demo song, and 7-seg VU meter" # One line description of what your project does
   language:     "Verilog" # other examples include SystemVerilog, Amaranth, VHDL, etc
   clock_hz:     25000000 # Clock frequency in Hz (or 0 if not applicable)
 
@@ -23,34 +23,34 @@ project:
 # This section is for the datasheet/website. Use descriptive names (e.g., RX, TX, MOSI, SCL, SEG_A, etc.).
 pinout:
   # Inputs
-  ui[0]: "IN0"
-  ui[1]: "IN1"
-  ui[2]: "IN2"
-  ui[3]: "IN3"
-  ui[4]: "IN4"
-  ui[5]: "IN5"
-  ui[6]: "IN6"
-  ui[7]: "IN7"
+  ui[0]: "UART_RX"
+  ui[1]: "BAUD_SEL"
+  ui[2]: "DEMO_EN"
+  ui[3]: "MUTE_CH0"
+  ui[4]: "MUTE_CH1"
+  ui[5]: "MUTE_CH2"
+  ui[6]: "MUTE_CH3"
+  ui[7]: "STEREO_EN"
 
   # Outputs
-  uo[0]: "CLB8_OUT"
-  uo[1]: "CLB9_OUT"
-  uo[2]: "CLB10_OUT"
-  uo[3]: "CLB11_OUT"
-  uo[4]: "CLB4_OUT"
-  uo[5]: "CLB5_OUT"
-  uo[6]: "CLB6_OUT"
-  uo[7]: "CLB7_OUT"
+  uo[0]: "VU_0"
+  uo[1]: "VU_1"
+  uo[2]: "VU_2"
+  uo[3]: "VU_3"
+  uo[4]: "VU_4"
+  uo[5]: "VU_5"
+  uo[6]: "VU_6"
+  uo[7]: "ACT_LED"
 
   # Bidirectional pins
-  uio[0]: "CFG_EN"
-  uio[1]: "CFG_CLK"
-  uio[2]: "CFG_DATA"
-  uio[3]: "USER_RST"
-  uio[4]: "USER_PAUSE"
-  uio[5]: "CFG_OUT"
-  uio[6]: "CLB0_OUT"
-  uio[7]: "CLB1_OUT"
+  uio[0]: "UART_MODE"
+  uio[1]: "TX_SEND"
+  uio[2]: ""
+  uio[3]: ""
+  uio[4]: "UART_TX"
+  uio[5]: "UART_ACT"
+  uio[6]: "AUDIO_R"
+  uio[7]: "AUDIO_L"
 
 # Do not change!
 yaml_version: 6
